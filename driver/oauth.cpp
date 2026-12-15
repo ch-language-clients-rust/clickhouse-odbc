@@ -649,15 +649,20 @@ void TokenProvider::refreshAccessToken() {
         "Content-Type: application/x-www-form-urlencoded",
         "Accept: application/json",
     };
-    // RFC 6749, section 2.3.1: HTTP Basic authentication, with the form-encoded client ID and secret.
-    if (!settings.client_secret.empty())
-        headers.push_back("Authorization: Basic " + encodeBase64(encodeFormComponent(settings.client_id) + ":" + encodeFormComponent(settings.client_secret)));
-
-    const auto response = post("token endpoint", settings.token_url, std::move(headers), formUrlEncode({
+    std::vector<std::pair<std::string, std::string>> fields = {
         {"grant_type", "refresh_token"},
         {"refresh_token", refresh_token},
-        {"client_id", settings.client_id},
-    }));
+    };
+    // RFC 6749, section 2.3.1: HTTP Basic authentication, with the form-encoded client ID and secret.
+    // Then the client ID is not also in the body: some identity providers, e.g. Okta, reject a request
+    // that has client credentials in more than one place. A client without a secret identifies itself
+    // with `client_id` in the body (section 3.2.1).
+    if (!settings.client_secret.empty())
+        headers.push_back("Authorization: Basic " + encodeBase64(encodeFormComponent(settings.client_id) + ":" + encodeFormComponent(settings.client_secret)));
+    else
+        fields.emplace_back("client_id", settings.client_id);
+
+    const auto response = post("token endpoint", settings.token_url, std::move(headers), formUrlEncode(fields));
 
     if (response.status != 200) {
         const auto error_code = knownErrorCode(response.body);

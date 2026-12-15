@@ -1474,6 +1474,9 @@ TEST_F(NetworkingOAuthTest, RefreshTokenAloneIsEnough)
     ASSERT_EQ(refreshes.size(), 1);
     // RFC 6749, section 2.3.1: Base64 of the form-encoded "test-client:s3cret%2F%2B".
     EXPECT_TRUE(hasHeader(refreshes[0], "Authorization: Basic dGVzdC1jbGllbnQ6czNjcmV0JTJGJTJC")) << refreshes[0].headers;
+    // The client ID is in the Authorization header only: some identity providers, e.g. Okta, reject
+    // a request that also has `client_id` in the body.
+    EXPECT_EQ(refreshes[0].body, "grant_type=refresh_token&refresh_token=refresh-1");
     EXPECT_EQ(token_exchange.requests().size(), 1);
 }
 
