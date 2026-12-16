@@ -905,6 +905,12 @@ std::vector<char> makeTokenExchangeResponse(const std::string & jwt)
     return makeJsonResponse("HTTP/1.1 200 OK", R"({"token":")" + jwt + R"("})");
 }
 
+std::vector<char> makeTokenResponse(const std::string & access_token, const std::string & extra_members = "")
+{
+    return makeJsonResponse("HTTP/1.1 200 OK",
+        R"({"access_token":")" + access_token + R"(","token_type":"Bearer")" + extra_members + "}");
+}
+
 // The server rejects the JWT before it starts a query, so the response has no X-ClickHouse-Query-Id header.
 std::vector<char> makeExpiredJwtResponse()
 {
@@ -923,7 +929,8 @@ bool hasHeader(const TcpServer::Request & request, const std::string & header)
 
 /**
  * OAuth: the driver exchanges the OAuth access token for a ClickHouse JWT at the token exchange
- * endpoint. The test server `token_exchange` plays this endpoint, `server` plays ClickHouse.
+ * endpoint, and gets new access tokens from the token endpoint of the identity provider. The
+ * test servers `token_exchange` and `identity_provider` play these endpoints, `server` plays ClickHouse.
  */
 class NetworkingOAuthTest : public NetworkingTest
 {
@@ -937,11 +944,14 @@ protected:
     // Reconnects with OAuth and the given tokens (e.g. "OAuthAccessToken=a;").
     void connectWithOAuth(const std::string & tokens, const std::string & url_query = "") {
         reconnect(tokens
-            + "OAuthTokenExchangeUrl=http://127.0.0.1:" + std::to_string(token_exchange.port()) + "/.api/auth/tokenExchange;", url_query);
+            + "OAuthTokenExchangeUrl=http://127.0.0.1:" + std::to_string(token_exchange.port()) + "/.api/auth/tokenExchange;"
+            + "OAuthTokenUrl=http://127.0.0.1:" + std::to_string(identity_provider.port()) + "/oauth/token;"
+            + "OAuthClientId=test-client;", url_query);
     }
 
     ClickHouseResponseGenerator data{};
     TcpServer token_exchange{0};
+    TcpServer identity_provider{0};
 };
 
 TEST_F(NetworkingOAuthTest, AccessTokenIsExchangedForAJwt)
@@ -963,18 +973,19 @@ TEST_F(NetworkingOAuthTest, AccessTokenIsExchangedForAJwt)
     EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-1")) << exchanges[0].headers;
     EXPECT_TRUE(hasHeader(exchanges[0], "Content-Type: application/json; charset=utf-8")) << exchanges[0].headers;
     EXPECT_EQ(exchanges[0].body, R"({"hostname": "127.0.0.1"})");
+    EXPECT_TRUE(identity_provider.requests().empty());
 }
 
 /**
  * The access token is opaque to the driver (RFC 6749, section 1.4): its `exp` claim has passed,
  * but the driver does not read it. It uses the access token until the token exchange endpoint
- * rejects it.
+ * rejects it, and does not refresh it before.
  */
 TEST_F(NetworkingOAuthTest, AccessTokenIsNotDecoded)
 {
     const auto access_token = makeJwt("access-1", -60);
     token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
-    connectWithOAuth("OAuthAccessToken=" + access_token + ";");
+    connectWithOAuth("OAuthAccessToken=" + access_token + ";OAuthRefreshToken=refresh-1;");
 
     for (int i = 0; i < 3; ++i) {
         ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
@@ -984,6 +995,7 @@ TEST_F(NetworkingOAuthTest, AccessTokenIsNotDecoded)
     const auto exchanges = token_exchange.requests();
     ASSERT_EQ(exchanges.size(), 1);
     EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer " + access_token)) << exchanges[0].headers;
+    EXPECT_TRUE(identity_provider.requests().empty());
 }
 
 /**
@@ -1023,6 +1035,7 @@ TEST_F(NetworkingOAuthTest, JwtIsRenewedBeforeItExpires)
     ASSERT_EQ(exchanges.size(), 3);
     for (const auto & exchange : exchanges)
         EXPECT_TRUE(hasHeader(exchange, "Authorization: Bearer access-1")) << exchange.headers;
+    EXPECT_TRUE(identity_provider.requests().empty());
 }
 
 /**
@@ -1391,6 +1404,110 @@ TEST_F(NetworkingOAuthTest, CatalogFunctionIsSentAgainAfterARejectedJwt)
     EXPECT_EQ(token_exchange.requests().size(), 2);
 }
 
+/**
+ * The driver knows when an access token expires only from the `expires_in` of the token response.
+ * When the server rejects the JWT and the access token has expired, the driver does not send the
+ * access token to the token exchange endpoint again: it gets a new one with the refresh token.
+ */
+TEST_F(NetworkingOAuthTest, ExpiredAccessTokenIsRefreshed)
+{
+    // access-2 expires in less than 30 seconds, so the driver treats it as expired after the first exchange.
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":10,"scope":"openid offline_access")"));
+    identity_provider.pushResponse(makeTokenResponse("access-3", R"(,"expires_in":86400)"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-2"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    server.pushResponse(makeExpiredJwtResponse());
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+
+    const auto requests = server.requests();
+    ASSERT_EQ(requests.size(), 3);
+    EXPECT_TRUE(hasHeader(requests[0], "Authorization: Bearer jwt-1")) << requests[0].headers;
+    EXPECT_TRUE(hasHeader(requests[1], "Authorization: Bearer jwt-1")) << requests[1].headers;
+    EXPECT_TRUE(hasHeader(requests[2], "Authorization: Bearer jwt-2")) << requests[2].headers;
+
+    const auto refreshes = identity_provider.requests();
+    ASSERT_EQ(refreshes.size(), 2);
+    EXPECT_TRUE(refreshes[0].headers.starts_with("POST /oauth/token HTTP/1.1\r\n")) << refreshes[0].headers;
+    EXPECT_TRUE(hasHeader(refreshes[0], "Content-Type: application/x-www-form-urlencoded")) << refreshes[0].headers;
+    EXPECT_EQ(refreshes[0].headers.find("Authorization:"), std::string::npos) << refreshes[0].headers;
+    EXPECT_EQ(refreshes[0].body, "grant_type=refresh_token&refresh_token=refresh-1&client_id=test-client");
+    EXPECT_EQ(refreshes[1].body, refreshes[0].body);
+
+    const auto exchanges = token_exchange.requests();
+    ASSERT_EQ(exchanges.size(), 2);
+    EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-2")) << exchanges[0].headers;
+    EXPECT_TRUE(hasHeader(exchanges[1], "Authorization: Bearer access-3")) << exchanges[1].headers;
+}
+
+/**
+ * The driver does not know when the access token that the application gives expires: it uses it
+ * until the token exchange endpoint rejects it, and then gets a new one with the refresh token.
+ */
+TEST_F(NetworkingOAuthTest, AccessTokenIsRefreshedWhenTheTokenExchangeRejectsIt)
+{
+    token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 401 Unauthorized", R"({"error":"Unauthorized"})"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":86400)"));
+    connectWithOAuth("OAuthAccessToken=access-1;OAuthRefreshToken=refresh-1;");
+
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+
+    const auto exchanges = token_exchange.requests();
+    ASSERT_EQ(exchanges.size(), 2);
+    EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-1")) << exchanges[0].headers;
+    EXPECT_TRUE(hasHeader(exchanges[1], "Authorization: Bearer access-2")) << exchanges[1].headers;
+    EXPECT_EQ(identity_provider.requests().size(), 1);
+}
+
+TEST_F(NetworkingOAuthTest, RefreshTokenAloneIsEnough)
+{
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":86400)"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;OAuthClientSecret=s3cret/+;");
+
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+
+    const auto refreshes = identity_provider.requests();
+    ASSERT_EQ(refreshes.size(), 1);
+    // RFC 6749, section 2.3.1: Base64 of the form-encoded "test-client:s3cret%2F%2B".
+    EXPECT_TRUE(hasHeader(refreshes[0], "Authorization: Basic dGVzdC1jbGllbnQ6czNjcmV0JTJGJTJC")) << refreshes[0].headers;
+    EXPECT_EQ(token_exchange.requests().size(), 1);
+}
+
+/**
+ * The identity provider may issue a new refresh token with every access token; the driver uses
+ * the newest one. Without `expires_in`, the driver does not know when the access token expires:
+ * it uses it until the token exchange endpoint rejects it.
+ */
+TEST_F(NetworkingOAuthTest, NewRefreshTokenIsUsed)
+{
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"refresh_token":"refresh-2")"));
+    identity_provider.pushResponse(makeTokenResponse("access-3", R"(,"refresh_token":"refresh-3")"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 401 Unauthorized", R"({"error":"Unauthorized"})"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-2"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    server.pushResponse(makeExpiredJwtResponse());
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    EXPECT_TRUE(hasHeader(server.requests().back(), "Authorization: Bearer jwt-2")) << server.requests().back().headers;
+
+    const auto refreshes = identity_provider.requests();
+    ASSERT_EQ(refreshes.size(), 2);
+    EXPECT_EQ(refreshes[0].body, "grant_type=refresh_token&refresh_token=refresh-1&client_id=test-client");
+    EXPECT_EQ(refreshes[1].body, "grant_type=refresh_token&refresh_token=refresh-2&client_id=test-client");
+
+    const auto exchanges = token_exchange.requests();
+    ASSERT_EQ(exchanges.size(), 3);
+    EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-2")) << exchanges[0].headers;
+    EXPECT_TRUE(hasHeader(exchanges[1], "Authorization: Bearer access-2")) << exchanges[1].headers;
+    EXPECT_TRUE(hasHeader(exchanges[2], "Authorization: Bearer access-3")) << exchanges[2].headers;
+}
+
 TEST_F(NetworkingOAuthTest, RejectedAccessTokenIsReportedAs28000)
 {
     token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 401 Unauthorized", R"({"error":"Unauthorized"})"));
@@ -1399,6 +1516,41 @@ TEST_F(NetworkingOAuthTest, RejectedAccessTokenIsReportedAs28000)
     const auto diag = diagnosticsOf([&] { fetch_sum(stmt); });
     EXPECT_EQ(diag, "1:[28000][1]The token exchange endpoint rejected the OAuth access token: HTTP status code 401");
     EXPECT_TRUE(server.requests().empty());
+}
+
+/**
+ * A rejected refresh token would be rejected again, so the driver does not send it again. The
+ * diagnostics have the status and the error code only, not the `error_description`.
+ */
+TEST_F(NetworkingOAuthTest, RejectedRefreshTokenIsReportedAs28000)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 400 Bad Request",
+        R"({"error":"invalid_grant","error_description":"Unknown or invalid refresh token."})"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    const std::string expected = "1:[28000][1]The identity provider rejected the OAuth refresh token: "
+        "HTTP status code 400: invalid_grant";
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_EQ(identity_provider.requests().size(), 1);
+    EXPECT_TRUE(token_exchange.requests().empty());
+    EXPECT_TRUE(server.requests().empty());
+}
+
+/**
+ * Other errors of the identity provider may be temporary: the next request tries again.
+ */
+TEST_F(NetworkingOAuthTest, IdentityProviderErrorIsRetriedWithTheNextRequest)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 503 Service Unavailable", R"({"error":"temporarily_unavailable"})"));
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":86400)"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    const auto diag = diagnosticsOf([&] { fetch_sum(stmt); });
+    EXPECT_EQ(diag, "1:[HY000][1]Could not get a new OAuth access token: HTTP status code 503: temporarily_unavailable");
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    EXPECT_EQ(identity_provider.requests().size(), 2);
 }
 
 TEST_F(NetworkingOAuthTest, TokenExchangeErrorIsReported)
@@ -1414,6 +1566,54 @@ TEST_F(NetworkingOAuthTest, TokenExchangeErrorIsReported)
     EXPECT_TRUE(server.requests().empty());
 }
 
+TEST_F(NetworkingOAuthTest, RejectedNewAccessTokenIsReportedAs28000)
+{
+    token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 401 Unauthorized", R"({"error":"Unauthorized"})"));
+    token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 403 Forbidden", R"({"error":"Forbidden"})"));
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":86400)"));
+    connectWithOAuth("OAuthAccessToken=access-1;OAuthRefreshToken=refresh-1;");
+
+    const auto diag = diagnosticsOf([&] { fetch_sum(stmt); });
+    EXPECT_EQ(diag, "1:[28000][1]The token exchange endpoint rejected the OAuth access token that the identity provider issued: HTTP status code 403");
+    EXPECT_EQ(token_exchange.requests().size(), 2);
+    EXPECT_EQ(identity_provider.requests().size(), 1);
+    EXPECT_TRUE(server.requests().empty());
+}
+
+/**
+ * The identity provider rejects the refresh token with HTTP status 403: the error code tells that
+ * the refresh token is not valid, so the driver does not send it again.
+ */
+TEST_F(NetworkingOAuthTest, RejectedRefreshTokenIsKnownByTheErrorCode)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 403 Forbidden", R"({"error":"invalid_grant"})"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    const std::string expected = "1:[28000][1]The identity provider rejected the OAuth refresh token: HTTP status code 403: invalid_grant";
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_EQ(identity_provider.requests().size(), 1);
+    EXPECT_TRUE(token_exchange.requests().empty());
+}
+
+/**
+ * An error with HTTP status 400 can be temporary too: only the error code tells that the refresh
+ * token is not valid. The next request tries again.
+ */
+TEST_F(NetworkingOAuthTest, TemporaryRefreshErrorWithStatus400IsRetriedWithTheNextRequest)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 400 Bad Request", R"({"error":"temporarily_unavailable"})"));
+    identity_provider.pushResponse(makeTokenResponse("access-2", R"(,"expires_in":86400)"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]Could not get a new OAuth access token: HTTP status code 400: temporarily_unavailable");
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    EXPECT_EQ(identity_provider.requests().size(), 2);
+    EXPECT_EQ(token_exchange.requests().size(), 1);
+}
+
 /**
  * An endpoint can copy the credentials of the request into its error response. The diagnostics
  * have the status and a known OAuth error code only, not other text of the response.
@@ -1422,12 +1622,18 @@ TEST_F(NetworkingOAuthTest, ErrorResponseTextIsNotInTheDiagnostics)
 {
     token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 500 Internal Server Error", "access-1 is not valid"));
     token_exchange.pushResponse(makeJsonResponse("HTTP/1.1 401 Unauthorized", R"({"error":"access-1"})"));
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 400 Bad Request",
+        R"({"error":"invalid_request","error_description":"refresh-1 is not valid"})"));
     connectWithOAuth("OAuthAccessToken=access-1;");
 
     EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
         "1:[HY000][1]Could not exchange the OAuth access token for a ClickHouse JWT: HTTP status code 500");
     EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
         "1:[28000][1]The token exchange endpoint rejected the OAuth access token: HTTP status code 401");
+
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]Could not get a new OAuth access token: HTTP status code 400: invalid_request");
     EXPECT_TRUE(server.requests().empty());
 }
 
@@ -1450,6 +1656,64 @@ TEST_F(NetworkingOAuthTest, IncompleteTokenExchangeResponseIsNotUsed)
     EXPECT_TRUE(diag.starts_with("1:[HY000][1]Could not read the response of the token exchange endpoint: ")) << diag;
     EXPECT_EQ(token_exchange.requests().size(), 1);
     EXPECT_TRUE(server.requests().empty());
+}
+
+/**
+ * RFC 6749, section 7.1: the driver does not use an access token of a type that it does not know.
+ * The token exchange endpoint takes a Bearer token only. The type is not case-sensitive.
+ */
+TEST_F(NetworkingOAuthTest, AccessTokenThatIsNotABearerTokenIsNotUsed)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 200 OK", R"({"access_token":"access-2","token_type":"DPoP"})"));
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 200 OK", R"({"access_token":"access-3"})"));
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 200 OK", R"({"access_token":"access-4","token_type":"bearer"})"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    const std::string expected = "1:[HY000][1]The token endpoint issued an access token that is not a Bearer token";
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }), expected);
+    EXPECT_TRUE(token_exchange.requests().empty());
+
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+    const auto exchanges = token_exchange.requests();
+    ASSERT_EQ(exchanges.size(), 1);
+    EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-4")) << exchanges[0].headers;
+    EXPECT_EQ(identity_provider.requests().size(), 3);
+}
+
+/**
+ * The identity provider issues a new refresh token, and may revoke the old one (RFC 6749, section
+ * 6), in a response whose access token the driver cannot use: not a Bearer token, missing, or with
+ * a control character. The driver keeps the new refresh token, so that the next request can get
+ * an access token with it.
+ */
+TEST_F(NetworkingOAuthTest, NewRefreshTokenIsKeptIfTheAccessTokenCannotBeUsed)
+{
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 200 OK",
+        R"({"access_token":"access-2","token_type":"DPoP","refresh_token":"refresh-2"})"));
+    identity_provider.pushResponse(makeJsonResponse("HTTP/1.1 200 OK",
+        R"({"token_type":"Bearer","refresh_token":"refresh-3"})"));
+    identity_provider.pushResponse(makeTokenResponse(R"(access-4\r\nX-Injected: yes)", R"(,"refresh_token":"refresh-4")"));
+    identity_provider.pushResponse(makeTokenResponse("access-5", R"(,"expires_in":86400)"));
+    token_exchange.pushResponse(makeTokenExchangeResponse("jwt-1"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]The token endpoint issued an access token that is not a Bearer token");
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]The response of the token endpoint has no 'access_token'");
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]The token endpoint issued a token with a control character");
+    ASSERT_EQ(fetch_sum(stmt), data.expected_sum());
+
+    const auto refreshes = identity_provider.requests();
+    ASSERT_EQ(refreshes.size(), 4);
+    for (std::size_t i = 0; i < refreshes.size(); ++i)
+        EXPECT_EQ(refreshes[i].body, "grant_type=refresh_token&refresh_token=refresh-" + std::to_string(i + 1) + "&client_id=test-client");
+    const auto exchanges = token_exchange.requests();
+    ASSERT_EQ(exchanges.size(), 1);
+    EXPECT_TRUE(hasHeader(exchanges[0], "Authorization: Bearer access-5")) << exchanges[0].headers;
 }
 
 /**
@@ -1512,6 +1776,15 @@ TEST_F(NetworkingOAuthTest, TokenWithAControlCharacterIsNotUsed)
 
     EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
         "1:[HY000][1]The token exchange endpoint issued a token with a control character");
+    EXPECT_EQ(token_exchange.requests().size(), 1);
+    EXPECT_TRUE(server.requests().empty());
+
+    identity_provider.pushResponse(makeTokenResponse(R"(access-2\nX-Injected: yes)", R"(,"expires_in":86400)"));
+    connectWithOAuth("OAuthRefreshToken=refresh-1;");
+
+    EXPECT_EQ(diagnosticsOf([&] { fetch_sum(stmt); }),
+        "1:[HY000][1]The token endpoint issued a token with a control character");
+    EXPECT_EQ(identity_provider.requests().size(), 1);
     EXPECT_EQ(token_exchange.requests().size(), 1);
     EXPECT_TRUE(server.requests().empty());
 }

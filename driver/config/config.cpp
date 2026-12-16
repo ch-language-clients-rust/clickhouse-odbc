@@ -264,6 +264,10 @@ key_value_map_t readDSNInfo(const std::string & dsn_utf8) {
             INI_COMPRESSION,
             INI_ACCESS_TOKEN,
             INI_OAUTH_ACCESS_TOKEN,
+            INI_OAUTH_REFRESH_TOKEN,
+            INI_OAUTH_CLIENT_ID,
+            INI_OAUTH_CLIENT_SECRET,
+            INI_OAUTH_TOKEN_URL,
             INI_OAUTH_TOKEN_EXCHANGE_URL
         }
     ) {

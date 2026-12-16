@@ -67,13 +67,15 @@ TEST(OAuthJson, LimitsTheNesting) {
 TEST(OAuthEndpoints, ResolvesClickHouseCloudHosts) {
     const auto * cloud = OAuth::cloudEndpointsForHost("abc123.us-east-1.aws.clickhouse.cloud");
     ASSERT_NE(cloud, nullptr);
+    EXPECT_EQ(cloud->auth_url, "https://auth.clickhouse.cloud");
     EXPECT_EQ(cloud->api_url, "https://console-api-internal.clickhouse.cloud");
+    EXPECT_EQ(cloud->client_id, "9Wf1YpSocOg5sp7GOcCjtrt6DWRAJ19S");
 
     EXPECT_EQ(OAuth::cloudEndpointsForHost("ABC123.US-EAST-1.AWS.CLICKHOUSE.CLOUD"), cloud);
 
     const auto * staging = OAuth::cloudEndpointsForHost("abc.eu-west-1.aws.clickhouse-staging.com");
     ASSERT_NE(staging, nullptr);
-    EXPECT_EQ(staging->api_url, "https://console-api-internal.clickhouse-staging.com");
+    EXPECT_EQ(staging->auth_url, "https://auth.control-plane.clickhouse-staging.com");
 
     const auto * dev = OAuth::cloudEndpointsForHost("abc.us-west-2.aws.clickhouse-dev.com");
     ASSERT_NE(dev, nullptr);
@@ -139,6 +141,14 @@ TEST(OAuthEndpoints, LoggableUrlHasNoCredentials) {
     EXPECT_EQ(OAuth::loggableEndpointUrl("http://[::1"), "******");
 }
 
+TEST(OAuthForm, EncodesTheFields) {
+    EXPECT_EQ(
+        OAuth::formUrlEncode({{"grant_type", "refresh_token"}, {"refresh_token", "a b&c=d+e/f~g.h_i-j"}, {"x", "\xC3\xA9"}}),
+        "grant_type=refresh_token&refresh_token=a%20b%26c%3Dd%2Be%2Ff~g.h_i-j&x=%C3%A9"
+    );
+    EXPECT_EQ(OAuth::formUrlEncode({}), "");
+}
+
 TEST(OAuthTokenProvider, NeedsATokenAndTheEndpoints) {
     auto settings = [] (const std::string & host) {
         OAuth::Settings settings;
@@ -147,12 +157,19 @@ TEST(OAuthTokenProvider, NeedsATokenAndTheEndpoints) {
         return settings;
     };
 
-    // ClickHouse Cloud: the token exchange endpoint is known.
+    // ClickHouse Cloud: all the endpoints are known.
     EXPECT_NO_THROW(OAuth::TokenProvider{settings("abc.us-east-1.aws.clickhouse.cloud")});
+    {
+        auto s = settings("abc.us-east-1.aws.clickhouse.cloud");
+        s.refresh_token = "refresh";
+        EXPECT_NO_THROW(OAuth::TokenProvider{s});
+    }
     {
         auto s = settings("abc.us-east-1.aws.clickhouse.cloud");
         s.access_token.clear();
         EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
+        s.refresh_token = "refresh";
+        EXPECT_NO_THROW(OAuth::TokenProvider{s});
     }
 
     // Another host: the token exchange endpoint is needed.
@@ -161,12 +178,37 @@ TEST(OAuthTokenProvider, NeedsATokenAndTheEndpoints) {
         auto s = settings("localhost");
         s.token_exchange_url = "http://localhost:9999/.api/auth/tokenExchange";
         EXPECT_NO_THROW(OAuth::TokenProvider{s});
+
+        // With a refresh token, the token endpoint and the client ID are needed too.
+        s.refresh_token = "refresh";
+        EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
+        s.token_url = "http://localhost:9999/oauth/token";
+        EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
+        s.client_id = "client";
+        EXPECT_NO_THROW(OAuth::TokenProvider{s});
+    }
+
+    // An explicit token endpoint needs an explicit client ID, also for ClickHouse Cloud.
+    {
+        auto s = settings("abc.us-east-1.aws.clickhouse.cloud");
+        s.refresh_token = "refresh";
+        s.token_url = "https://idp.example.com/oauth/token";
+        EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
+        s.client_id = "client";
+        EXPECT_NO_THROW(OAuth::TokenProvider{s});
     }
 
     // The tokens are never sent over plain http to another host.
     {
         auto s = settings("localhost");
         s.token_exchange_url = "http://idp.example.com/.api/auth/tokenExchange";
+        EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
+    }
+    {
+        auto s = settings("abc.us-east-1.aws.clickhouse.cloud");
+        s.refresh_token = "refresh";
+        s.token_url = "http://idp.example.com/oauth/token";
+        s.client_id = "client";
         EXPECT_THROW(OAuth::TokenProvider{s}, std::runtime_error);
     }
 }

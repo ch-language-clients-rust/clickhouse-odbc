@@ -101,8 +101,12 @@ The list of DSN parameters recognized by the driver is as follows:
 |         `Path`          |                                                         `/query`                                                         | Path portion of the URL                                                                                                                                                                                                                                                                                                                                                                                                      |
 |   `UID` or `Username`   |                                                        `default`                                                         | User name                                                                                                                                                                                                                                                                                                                                                                                                                    |
 |   `PWD` or `Password`   |                                                          empty                                                           | Password                                                                                                                                                                                                                                                                                                                                                                                                                     |
-|      `AccessToken`      | empty | A JWT that the driver sends to the server as the bearer token (`Authorization: Bearer <JWT>`), instead of `UID` and `PWD`. The driver does not read it: the application gets a new one when it expires. Cannot be used together with `OAuthAccessToken` |
+|      `AccessToken`      | empty | A JWT that the driver sends to the server as the bearer token (`Authorization: Bearer <JWT>`), instead of `UID` and `PWD`. The driver does not read it: the application gets a new one when it expires. Cannot be used together with `OAuthAccessToken` or `OAuthRefreshToken` |
 |   `OAuthAccessToken`    | empty | An OAuth access token of the identity provider of ClickHouse Cloud. The driver exchanges it for a ClickHouse JWT, see [OAuth (ClickHouse Cloud)](#oauth-clickhouse-cloud) |
+|   `OAuthRefreshToken`   | empty | An OAuth refresh token. The driver gets new access tokens with it (RFC 6749, section 6). Can be used without `OAuthAccessToken` |
+|     `OAuthClientId`     | for a host of ClickHouse Cloud: the OAuth client of the ClickHouse clients | The OAuth client that the refresh token was issued to. Required with `OAuthTokenUrl` |
+|   `OAuthClientSecret`   | empty | The secret of the OAuth client, if it has one. The driver sends it with HTTP Basic authentication (RFC 6749, section 2.3.1) |
+|     `OAuthTokenUrl`     | for a host of ClickHouse Cloud: the token endpoint of its identity provider | The token endpoint of the identity provider, used with `OAuthRefreshToken`. Must be an `https` URL, or an `http` URL of a loopback address |
 | `OAuthTokenExchangeUrl` | for a host of ClickHouse Cloud: the token exchange endpoint of the ClickHouse Cloud API | The endpoint that exchanges the access token for a ClickHouse JWT. Required for a host that is not a host of ClickHouse Cloud. Must be an `https` URL, or an `http` URL of a loopback address |
 |       `Database`        |                                                        `default`                                                         | Database name to connect to                                                                                                                                                                                                                                                                                                                                                                                                  |
 |        `Timeout`        |                                                           `30`                                                           | Connection timeout                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -134,18 +138,18 @@ Note, that currently there is a difference in timezone handling between `ODBCDri
 
 ### OAuth (ClickHouse Cloud)
 
-With `OAuthAccessToken`, the driver authenticates to ClickHouse Cloud with a ClickHouse JWT, instead of `UID` and `PWD`:
+With `OAuthAccessToken` or `OAuthRefreshToken`, the driver authenticates to ClickHouse Cloud with a ClickHouse JWT, instead of `UID` and `PWD`:
 
-1. The application gets an OAuth access token from the identity provider of ClickHouse Cloud.
+1. The application gets an OAuth access token, a refresh token, or both, from the identity provider of ClickHouse Cloud.
 2. The driver exchanges the access token for a ClickHouse JWT at the token exchange endpoint of ClickHouse Cloud. It sends the JWT to the server as the bearer token (`Authorization: Bearer <JWT>`).
-3. The driver does not know when the access token expires. When the token exchange endpoint rejects it, for example because it has expired, the statement fails with SQLSTATE 28000, and the application connects again with a new access token.
+3. With `OAuthRefreshToken`, the driver gets a new access token from the identity provider when the current one expires (by the `expires_in` of the token response), or when the token exchange endpoint rejects it.
 
-For a host of ClickHouse Cloud (`*.clickhouse.cloud`), the driver knows the token exchange endpoint. For another host, set `OAuthTokenExchangeUrl`. `AccessToken` cannot be used together with OAuth.
+For a host of ClickHouse Cloud (`*.clickhouse.cloud`), the driver knows the endpoints. For another host, set `OAuthTokenExchangeUrl`, and with `OAuthRefreshToken` also `OAuthTokenUrl` and `OAuthClientId`. `AccessToken` cannot be used together with OAuth.
 
 HTTPS:
 
 - With OAuth, `Proto` is `https` by default for a host of ClickHouse Cloud, if `Proto`, the scheme of `Url` and `Port` are not set.
-- The connection fails if it uses `http`, except to a loopback address (`localhost`, `127.0.0.0/8`, `::1`). The same rule applies to `OAuthTokenExchangeUrl`.
+- The connection fails if it uses `http`, except to a loopback address (`localhost`, `127.0.0.0/8`, `::1`). The same rule applies to `OAuthTokenUrl` and `OAuthTokenExchangeUrl`.
 - The driver does not follow a redirect to another scheme, host or port.
 
 Renewal of the JWT:

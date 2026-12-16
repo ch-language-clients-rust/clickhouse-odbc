@@ -18,11 +18,16 @@ std::string loggableValue(const std::string & key, const std::string & value) {
         Poco::UTF8::icompare(key, INI_PWD) == 0 ||
         Poco::UTF8::icompare(key, INI_PASSWORD) == 0 ||
         Poco::UTF8::icompare(key, INI_ACCESS_TOKEN) == 0 ||
-        Poco::UTF8::icompare(key, INI_OAUTH_ACCESS_TOKEN) == 0
+        Poco::UTF8::icompare(key, INI_OAUTH_ACCESS_TOKEN) == 0 ||
+        Poco::UTF8::icompare(key, INI_OAUTH_REFRESH_TOKEN) == 0 ||
+        Poco::UTF8::icompare(key, INI_OAUTH_CLIENT_SECRET) == 0
     ) {
         return (value.empty() ? "" : "******");
     }
-    if (Poco::UTF8::icompare(key, INI_OAUTH_TOKEN_EXCHANGE_URL) == 0) {
+    if (
+        Poco::UTF8::icompare(key, INI_OAUTH_TOKEN_URL) == 0 ||
+        Poco::UTF8::icompare(key, INI_OAUTH_TOKEN_EXCHANGE_URL) == 0
+    ) {
         return (value.empty() ? "" : OAuth::loggableEndpointUrl(value));
     }
     return value;
@@ -197,10 +202,14 @@ void Connection::connect(const std::string & connection_string) {
     session = std::make_shared<HttpSession>(std::move(settings));
 
     try {
-        if (!oauth_access_token.empty()) {
+        if (!oauth_access_token.empty() || !oauth_refresh_token.empty()) {
             OAuth::Settings oauth_settings;
             oauth_settings.host = server;
             oauth_settings.access_token = oauth_access_token;
+            oauth_settings.refresh_token = oauth_refresh_token;
+            oauth_settings.client_id = oauth_client_id;
+            oauth_settings.client_secret = oauth_client_secret;
+            oauth_settings.token_url = oauth_token_url;
             oauth_settings.token_exchange_url = oauth_token_exchange_url;
             // The tokens are sent to other hosts than the server, so `SSLMode=allow` and the client
             // certificate are not used for them.
@@ -245,6 +254,10 @@ void Connection::resetConfiguration() {
     stringmaxlength = 0;
     access_token.clear();
     oauth_access_token.clear();
+    oauth_refresh_token.clear();
+    oauth_client_id.clear();
+    oauth_client_secret.clear();
+    oauth_token_url.clear();
     oauth_token_exchange_url.clear();
     oauth.reset();
 }
@@ -478,6 +491,34 @@ void Connection::setConfiguration(const key_value_map_t & cs_fields, const key_v
                 oauth_access_token = value;
             }
         }
+        else if (Poco::UTF8::icompare(key, INI_OAUTH_REFRESH_TOKEN) == 0) {
+            recognized_key = true;
+            valid_value = true;
+            if (valid_value) {
+                oauth_refresh_token = value;
+            }
+        }
+        else if (Poco::UTF8::icompare(key, INI_OAUTH_CLIENT_ID) == 0) {
+            recognized_key = true;
+            valid_value = true;
+            if (valid_value) {
+                oauth_client_id = value;
+            }
+        }
+        else if (Poco::UTF8::icompare(key, INI_OAUTH_CLIENT_SECRET) == 0) {
+            recognized_key = true;
+            valid_value = true;
+            if (valid_value) {
+                oauth_client_secret = value;
+            }
+        }
+        else if (Poco::UTF8::icompare(key, INI_OAUTH_TOKEN_URL) == 0) {
+            recognized_key = true;
+            valid_value = (value.empty() || OAuth::isAllowedEndpointUrl(value));
+            if (valid_value) {
+                oauth_token_url = value;
+            }
+        }
         else if (Poco::UTF8::icompare(key, INI_OAUTH_TOKEN_EXCHANGE_URL) == 0) {
             recognized_key = true;
             valid_value = (value.empty() || OAuth::isAllowedEndpointUrl(value));
@@ -581,7 +622,7 @@ void Connection::setConfiguration(const key_value_map_t & cs_fields, const key_v
         }
     }
 
-    const bool oauth_configured = !oauth_access_token.empty();
+    const bool oauth_configured = (!oauth_access_token.empty() || !oauth_refresh_token.empty());
 
     // A ClickHouse Cloud service takes https only. With OAuth, the JWT must not go over http, so
     // https is the default for the hosts of ClickHouse Cloud.
@@ -638,7 +679,7 @@ void Connection::setConfiguration(const key_value_map_t & cs_fields, const key_v
         throw std::runtime_error("OAuth needs https: set Proto=https, or use an https URL. Plain http is allowed only to a loopback address");
 
     if (oauth_configured && !access_token.empty())
-        throw std::runtime_error("AccessToken cannot be used together with OAuthAccessToken");
+        throw std::runtime_error("AccessToken cannot be used together with OAuthAccessToken or OAuthRefreshToken");
 
     if (oauth_configured && !password.empty())
         LOG("Both OAuth and Password are configured, OAuth will be used and Password ignored");

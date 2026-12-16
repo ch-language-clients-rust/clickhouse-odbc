@@ -3,7 +3,7 @@
 #include "driver/exception.h"
 
 #include <Poco/Base64Decoder.h>
-#include <Poco/Base64Encoder.h> // Poco::BASE64_URL_ENCODING, for Poco::Base64Decoder
+#include <Poco/Base64Encoder.h>
 #include <Poco/JSONString.h>
 #include <Poco/URI.h>
 
@@ -19,8 +19,9 @@ namespace OAuth {
 
 namespace {
 
-// A new JWT is requested when the current one expires in less than this, by the `exp` claim of the
-// JWT. clickhouse-client uses the same time for its tokens.
+// A new access token or JWT is requested when the current one expires in less than this: by the
+// `expires_in` of the token response, or by the `exp` claim of the JWT. clickhouse-client uses the
+// same time for its tokens.
 constexpr std::int64_t expiration_buffer_seconds = 30;
 
 // The limit for the response of an OAuth endpoint.
@@ -31,18 +32,24 @@ const std::array<std::pair<std::string_view, CloudEndpoints>, 3> cloud_endpoints
     {
         ".clickhouse-dev.com",
         {
+            "https://auth.control-plane.clickhouse-dev.com",
+            "dKv0XkTAw7rghGiAa5sjPFYGQUVtjzuz",
             "https://console-api-internal.clickhouse-dev.com",
         },
     },
     {
         ".clickhouse-staging.com",
         {
+            "https://auth.control-plane.clickhouse-staging.com",
+            "rpEkizLMmAU95MP4JL8ERefbVXtUQSFs",
             "https://console-api-internal.clickhouse-staging.com",
         },
     },
     {
         ".clickhouse.cloud",
         {
+            "https://auth.clickhouse.cloud",
+            "9Wf1YpSocOg5sp7GOcCjtrt6DWRAJ19S",
             "https://console-api-internal.clickhouse.cloud",
         },
     },
@@ -327,6 +334,44 @@ private:
     std::size_t pos = 0;
 };
 
+// The integer part of a JSON number, if it has no exponent and fits.
+std::optional<std::int64_t> toInteger(const std::string & number) {
+    if (number.find_first_of("eE") != std::string::npos)
+        return std::nullopt;
+    std::size_t i = 0;
+    const bool negative = (i < number.size() && number[i] == '-');
+    if (negative)
+        ++i;
+    std::int64_t value = 0;
+    std::size_t digit_count = 0;
+    for (; i < number.size() && number[i] >= '0' && number[i] <= '9'; ++i) {
+        if (++digit_count > 18)
+            return std::nullopt;
+        value = value * 10 + (number[i] - '0');
+    }
+    if (digit_count == 0 || (i < number.size() && number[i] != '.'))
+        return std::nullopt;
+    return (negative ? -value : value);
+}
+
+std::string encodeFormComponent(const std::string & value) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char ch : value) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if ((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') ||
+            byte == '-' || byte == '.' || byte == '_' || byte == '~'
+        ) {
+            out += ch;
+        } else {
+            out += '%';
+            out += hex[byte >> 4];
+            out += hex[byte & 0x0F];
+        }
+    }
+    return out;
+}
+
 // Decodes base64url (RFC 4648, section 5), with or without padding. Empty if the text is not valid.
 std::optional<std::string> decodeBase64Url(const std::string & text) {
     try {
@@ -340,6 +385,15 @@ std::optional<std::string> decodeBase64Url(const std::string & text) {
     catch (const std::exception &) {
         return std::nullopt; // Poco::DataFormatException: a character that is not base64url
     }
+}
+
+std::string encodeBase64(const std::string & value) {
+    std::ostringstream out;
+    Poco::Base64Encoder encoder(out);
+    encoder.rdbuf()->setLineLength(0);
+    encoder << value;
+    encoder.close();
+    return out.str();
 }
 
 // The error codes of RFC 6749 (sections 4.1.2.1 and 5.2) and RFC 6750 (section 3.1).
@@ -443,6 +497,18 @@ std::map<std::string, JsonValue> parseJsonObject(std::string_view json) {
     return JsonReader(json).readObjectMembers();
 }
 
+std::string formUrlEncode(const std::vector<std::pair<std::string, std::string>> & fields) {
+    std::string out;
+    for (const auto & [name, value] : fields) {
+        if (!out.empty())
+            out += '&';
+        out += encodeFormComponent(name);
+        out += '=';
+        out += encodeFormComponent(value);
+    }
+    return out;
+}
+
 bool hasControlCharacter(std::string_view text) {
     for (const char ch : text) {
         const auto byte = static_cast<unsigned char>(ch);
@@ -497,9 +563,10 @@ std::optional<std::int64_t> jwtExpiry(const std::string & jwt) {
 TokenProvider::TokenProvider(Settings settings_)
     : settings(std::move(settings_))
     , access_token(settings.access_token)
+    , refresh_token(settings.refresh_token)
 {
-    if (access_token.empty())
-        throw std::runtime_error("OAuth: OAuthAccessToken is required");
+    if (access_token.empty() && refresh_token.empty())
+        throw std::runtime_error("OAuth: OAuthAccessToken or OAuthRefreshToken is required");
 
     // The expiry of OAuthAccessToken is not known: the driver uses it until the token exchange
     // endpoint rejects it.
@@ -513,6 +580,22 @@ TokenProvider::TokenProvider(Settings settings_)
     }
     if (!isAllowedEndpointUrl(settings.token_exchange_url))
         throw std::runtime_error("OAuth: OAuthTokenExchangeUrl must be an https URL");
+
+    if (!refresh_token.empty()) {
+        // The client ID of ClickHouse Cloud is used only with the token endpoint of ClickHouse Cloud:
+        // a refresh token is bound to the client that it was issued to.
+        if (settings.token_url.empty()) {
+            if (!cloud)
+                throw std::runtime_error("OAuth: OAuthTokenUrl is required with OAuthRefreshToken, because '" + settings.host + "' is not the host of a ClickHouse Cloud service");
+            settings.token_url = std::string(cloud->auth_url) + "/oauth/token";
+            if (settings.client_id.empty())
+                settings.client_id = cloud->client_id;
+        }
+        if (settings.client_id.empty())
+            throw std::runtime_error("OAuth: OAuthClientId is required with OAuthTokenUrl");
+        if (!isAllowedEndpointUrl(settings.token_url))
+            throw std::runtime_error("OAuth: OAuthTokenUrl must be an https URL");
+    }
 
     session = std::make_shared<HttpSession>(settings.http);
 }
@@ -548,8 +631,78 @@ TokenProvider::Response TokenProvider::post(const std::string & endpoint, const 
     return {status, std::move(response_body)};
 }
 
+bool TokenProvider::accessTokenExpired() const {
+    return (access_token_expires_at && now() >= *access_token_expires_at - expiration_buffer_seconds);
+}
+
 bool TokenProvider::jwtExpired() const {
     return (jwt_expires_at && now() >= *jwt_expires_at - expiration_buffer_seconds);
+}
+
+void TokenProvider::refreshAccessToken() {
+    if (!refresh_error.empty())
+        throw SqlException(refresh_error, "28000");
+
+    LOG("OAuth: requesting a new access token from " << loggableEndpointUrl(settings.token_url));
+
+    std::vector<std::string> headers = {
+        "Content-Type: application/x-www-form-urlencoded",
+        "Accept: application/json",
+    };
+    // RFC 6749, section 2.3.1: HTTP Basic authentication, with the form-encoded client ID and secret.
+    if (!settings.client_secret.empty())
+        headers.push_back("Authorization: Basic " + encodeBase64(encodeFormComponent(settings.client_id) + ":" + encodeFormComponent(settings.client_secret)));
+
+    const auto response = post("token endpoint", settings.token_url, std::move(headers), formUrlEncode({
+        {"grant_type", "refresh_token"},
+        {"refresh_token", refresh_token},
+        {"client_id", settings.client_id},
+    }));
+
+    if (response.status != 200) {
+        const auto error_code = knownErrorCode(response.body);
+        const auto error = describeErrorResponse(response.status, error_code);
+        LOG("OAuth: the token endpoint failed: " << error);
+        // RFC 6749, section 5.2: these errors mean that the identity provider rejected the refresh
+        // token or the client, so trying again would fail again. The HTTP status does not tell this:
+        // other errors, also with status 400 or 401, may be temporary.
+        if (error_code == "invalid_grant" || error_code == "invalid_client" || error_code == "unauthorized_client") {
+            refresh_error = "The identity provider rejected the OAuth refresh token: " + error;
+            throw SqlException(refresh_error, "28000");
+        }
+        throw std::runtime_error("Could not get a new OAuth access token: " + error);
+    }
+
+    std::map<std::string, JsonValue> members;
+    try {
+        members = parseJsonObject(response.body);
+    }
+    catch (const std::exception & ex) {
+        throw std::runtime_error(std::string("The response of the token endpoint is not valid: ") + ex.what());
+    }
+
+    // The identity provider may issue a new refresh token, and revoke the old one (RFC 6749, section 6).
+    // The driver keeps it first, also if it cannot use the rest of the response.
+    const auto new_refresh_token = members.find("refresh_token");
+    if (new_refresh_token != members.end() && new_refresh_token->second.type == JsonValue::Type::String && !new_refresh_token->second.text.empty())
+        refresh_token = new_refresh_token->second.text;
+
+    // RFC 6749, section 7.1: the driver must not use an access token of a type that it does not know.
+    // The token exchange endpoint takes a Bearer token only.
+    const auto token_type = members.find("token_type");
+    if (token_type == members.end() || token_type->second.type != JsonValue::Type::String || toLower(token_type->second.text) != "bearer")
+        throw std::runtime_error("The token endpoint issued an access token that is not a Bearer token");
+
+    access_token = tokenMember(members, "access_token", "token endpoint");
+    // Without `expires_in`, the driver uses the access token until the token exchange endpoint rejects it.
+    access_token_expires_at.reset();
+    const auto expires_in = members.find("expires_in");
+    if (expires_in != members.end() && expires_in->second.type == JsonValue::Type::Number) {
+        if (const auto seconds = toInteger(expires_in->second.text))
+            access_token_expires_at = now() + *seconds;
+    }
+
+    LOG("OAuth: received a new access token");
 }
 
 bool TokenProvider::exchangeAccessToken(std::string & rejection) {
@@ -603,11 +756,25 @@ std::string TokenProvider::getJWT() {
 
     invalidateJWT();
 
+    bool refreshed = false;
+    if (!refresh_token.empty() && (access_token.empty() || accessTokenExpired())) {
+        refreshAccessToken();
+        refreshed = true;
+    }
+
     std::string rejection;
     if (exchangeAccessToken(rejection))
         return jwt;
 
-    throw SqlException("The token exchange endpoint rejected the OAuth access token: " + rejection, "28000");
+    if (refresh_token.empty() || refreshed)
+        throw SqlException("The token exchange endpoint rejected the OAuth access token: " + rejection, "28000");
+
+    // The access token may have been revoked, or have expired without the driver knowing when.
+    refreshAccessToken();
+    if (exchangeAccessToken(rejection))
+        return jwt;
+
+    throw SqlException("The token exchange endpoint rejected the OAuth access token that the identity provider issued: " + rejection, "28000");
 }
 
 void TokenProvider::invalidateJWT() {

@@ -53,13 +53,17 @@ public: // Configuration fields.
     bool sql_compatibility_settings = false;
     std::string access_token;
     std::string oauth_access_token;
+    std::string oauth_refresh_token;
+    std::string oauth_client_id;
+    std::string oauth_client_secret;
+    std::string oauth_token_url;
     std::string oauth_token_exchange_url;
 
 public:
     std::shared_ptr<HttpSession> session;
     int redirect_limit = 10;
 
-    // Set if OAuthAccessToken is configured.
+    // Set if OAuthAccessToken or OAuthRefreshToken is configured.
     std::unique_ptr<OAuth::TokenProvider> oauth;
 
 public:
@@ -78,8 +82,8 @@ public:
     // Return a Base64 encoded string of "user:password".
     std::string buildCredentialsString() const;
 
-    // Return the Authorization header for a request to the server. With OAuth, this can send a
-    // request to the token exchange endpoint first.
+    // Return the Authorization header for a request to the server. With OAuth, this can send
+    // requests to the identity provider and to the token exchange endpoint first.
     std::string buildAuthorizationHeader();
 
     // Return a crafted User-Agent string.

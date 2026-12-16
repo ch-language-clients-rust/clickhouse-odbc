@@ -15,15 +15,17 @@
 //
 // The application gives an OAuth access token of the ClickHouse Cloud identity provider
 // (`OAuthAccessToken`). The driver exchanges it for a ClickHouse JWT at the token exchange endpoint
-// of the ClickHouse Cloud API, and sends the JWT to the server as the bearer token. A ClickHouse
-// JWT is valid for a short time only (about 5 minutes). The driver gets a new one 30 seconds before
-// the `exp` claim of the JWT, and when the server rejects it.
+// of the ClickHouse Cloud API, and sends the JWT to the server as the bearer token. A ClickHouse JWT
+// is valid for a short time only (about 5 minutes). The driver gets a new one 30 seconds before the
+// `exp` claim of the JWT, and when the server rejects it. With a refresh token (`OAuthRefreshToken`),
+// the driver also gets a new access token from the identity provider when the current one expires
+// (RFC 6749, section 6).
 //
 // The driver reads only the `exp` claim of the ClickHouse JWT, and only as a hint for when to get a
 // new one. It does not check the signature: the server does. A JWT without an `exp` claim that the
 // driver can read is used until the server rejects it. The access token is opaque to the driver
-// (RFC 6749, section 1.4): the driver does not know when it expires, and uses it until the token
-// exchange endpoint rejects it.
+// (RFC 6749, section 1.4): it knows when an access token expires only from the `expires_in` of the
+// token response.
 //
 // This follows CloudJWTProvider and JWTProvider of clickhouse-client (src/Client in the ClickHouse
 // repository), without the interactive device code login.
@@ -31,7 +33,9 @@ namespace OAuth {
 
 // The endpoints that clickhouse-client uses for a ClickHouse Cloud service.
 struct CloudEndpoints {
-    std::string_view api_url; // the ClickHouse Cloud API, which has the token exchange endpoint
+    std::string_view auth_url;  // the identity provider
+    std::string_view client_id; // the OAuth client of the ClickHouse clients
+    std::string_view api_url;   // the ClickHouse Cloud API, which has the token exchange endpoint
 };
 
 // The endpoints for the host name of a ClickHouse Cloud service, or nullptr for any other host.
@@ -58,6 +62,9 @@ struct JsonValue {
 // checked, but their contents are not returned. Throws std::runtime_error if the text is not valid JSON.
 std::map<std::string, JsonValue> parseJsonObject(std::string_view json);
 
+// Encodes the fields as application/x-www-form-urlencoded.
+std::string formUrlEncode(const std::vector<std::pair<std::string, std::string>> & fields);
+
 // True if `text` has a control character: a byte 0x00-0x1F or 0x7F, e.g. CR, LF, NUL or DEL. In a
 // token, these could end the Authorization header and add another header to the request.
 bool hasControlCharacter(std::string_view text);
@@ -75,6 +82,10 @@ std::optional<std::int64_t> jwtExpiry(const std::string & jwt);
 struct Settings {
     std::string host;               // the ClickHouse server, sent to the token exchange endpoint
     std::string access_token;       // OAuthAccessToken
+    std::string refresh_token;      // OAuthRefreshToken
+    std::string client_id;          // OAuthClientId
+    std::string client_secret;      // OAuthClientSecret
+    std::string token_url;          // OAuthTokenUrl: the token endpoint of the identity provider
     std::string token_exchange_url; // OAuthTokenExchangeUrl
     HttpSettings http;
 };
@@ -87,9 +98,9 @@ public:
     // needed is not set and cannot be deduced from the host, or is not allowed.
     explicit TokenProvider(Settings settings);
 
-    // Returns the ClickHouse JWT. Gets a new one if there is none, e.g. after invalidateJWT(), or
-    // if the `exp` claim of the JWT is less than 30 seconds away. Throws SqlException with SQLSTATE
-    // 28000 if the token exchange endpoint rejects the access token.
+    // Returns the ClickHouse JWT. Gets a new one if there is none, e.g. after invalidateJWT(), or if
+    // the `exp` claim of the JWT is less than 30 seconds away. Throws SqlException with SQLSTATE
+    // 28000 if the identity provider or the token exchange endpoint rejects the tokens.
     std::string getJWT();
 
     // Forgets the ClickHouse JWT, after the server rejected it.
@@ -108,12 +119,17 @@ private:
     // Returns false, and describes the response in `rejection`, if the endpoint rejected the access
     // token (HTTP 401 or 403).
     bool exchangeAccessToken(std::string & rejection);
+    void refreshAccessToken();
+    bool accessTokenExpired() const;
     bool jwtExpired() const;
 
     Settings settings;
     std::shared_ptr<HttpSession> session;
 
     std::string access_token;
+    std::optional<std::int64_t> access_token_expires_at; // from `expires_in`; empty: not known
+    std::string refresh_token;
+    std::string refresh_error; // set when the identity provider rejected the refresh token
 
     std::string jwt;
     std::optional<std::int64_t> jwt_expires_at; // from the `exp` claim; empty: used until the server rejects it
